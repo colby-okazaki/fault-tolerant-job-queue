@@ -1,5 +1,5 @@
 {
-  "name": "distributed-job-queue",
+  "name": "fault-tolerant-job-queue",
   "version": "1.0.0",
   "description": "Redis Streams job queue with retries, exponential backoff, DLQ and idempotent workers",
   "scripts": {
