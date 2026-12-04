@@ -152,6 +152,12 @@ export class Queue {
     return (await this.redis.eval(PROMOTE_LUA, 2, this.keys.delayed, this.keys.stream, limit)) as number;
   }
 
+  /** Current time on the Redis server, in ms. The one clock all scheduling uses. */
+  async redisTimeMs(): Promise<number> {
+    const [sec, usec] = (await this.redis.call('TIME')) as [string, string];
+    return Number(sec) * 1000 + Math.floor(Number(usec) / 1000);
+  }
+
   // ---------- consuming ----------
 
   /** Blocking read of new messages. Use a dedicated connection per caller: BLOCK ties it up. */
