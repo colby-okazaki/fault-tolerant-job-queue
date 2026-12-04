@@ -5,6 +5,7 @@ import type { Config } from './config.js';
 import type { JobRepo } from './db.js';
 import type { JobDefinition } from './jobs/handlers.js';
 import { logger } from './logger.js';
+import { ApiMetrics } from './metrics.js';
 import type { Queue } from './queue.js';
 import { RateLimiter, rateLimitMiddleware } from './rateLimit.js';
 import type { JobEnvelope } from './types.js';
@@ -14,6 +15,8 @@ export interface ApiDeps {
   queue: Queue;
   repo: JobRepo;
   registry: Record<string, JobDefinition>;
+  /** Prometheus metrics for this API process. Default: a fresh registry. */
+  metrics?: ApiMetrics;
 }
 
 const EnqueueBody = z.object({
@@ -26,9 +29,23 @@ const EnqueueBody = z.object({
 
 const UUID = z.string().uuid();
 
-export function createApp({ config, queue, repo, registry }: ApiDeps) {
+export function createApp({ config, queue, repo, registry, metrics = new ApiMetrics(queue) }: ApiDeps) {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
+
+  // Count every request by its route pattern (e.g. /jobs/:id), never the raw
+  // URL, so job IDs don't explode the number of time series.
+  app.use((req, res, next) => {
+    res.on('finish', () => {
+      const route = req.route?.path ? `${req.baseUrl}${req.route.path}` : 'unmatched';
+      metrics.requests.inc({ method: req.method, route, status: String(res.statusCode) });
+    });
+    next();
+  });
+
+  app.get('/metrics', async (_req, res) => {
+    res.type(metrics.registry.contentType).send(await metrics.registry.metrics());
+  });
 
   app.get('/health', async (_req, res) => {
     await Promise.all([queue.redis.ping(), repo.pool.query('SELECT 1')]);
@@ -37,9 +54,10 @@ export function createApp({ config, queue, repo, registry }: ApiDeps) {
 
   const limitJobs =
     config.rateLimitPerSec > 0
-      ? rateLimitMiddleware(new RateLimiter(queue.redis, config.keyPrefix, config.rateLimitPerSec, config.rateLimitBurst), () =>
-          queue.incr('rate_limited'),
-        )
+      ? rateLimitMiddleware(new RateLimiter(queue.redis, config.keyPrefix, config.rateLimitPerSec, config.rateLimitBurst), () => {
+          metrics.rateLimited.inc();
+          return queue.incr('rate_limited');
+        })
       : (_req: Request, _res: Response, next: NextFunction) => next();
 
   app.post('/jobs', limitJobs, async (req, res) => {
@@ -73,6 +91,7 @@ export function createApp({ config, queue, repo, registry }: ApiDeps) {
       await repo.transition(job.id, 'failed', 0, { error: 'failed to enqueue' }).catch(() => {});
       return res.status(503).json({ error: 'queue unavailable', id: job.id });
     }
+    metrics.enqueued.inc({ type });
     res.status(202).location(`/jobs/${job.id}`).json({ id: job.id, status: job.status });
   });
 

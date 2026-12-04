@@ -26,7 +26,7 @@ const api = values.api!;
 const pool = new pg.Pool({ connectionString: values.db });
 
 async function counters(): Promise<Record<string, number>> {
-  const res = await fetch(`${api}/stats`);
+  const res = await fetch(`${api}/stats`, { signal: AbortSignal.timeout(10_000) });
   return ((await res.json()) as any).queue.counters;
 }
 
@@ -49,6 +49,8 @@ await Promise.all(
       next++;
       for (;;) {
         const res = await fetch(`${api}/jobs`, {
+          // Fail loudly instead of hanging forever if the API is restarting.
+          signal: AbortSignal.timeout(10_000),
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-client-id': 'bench' },
           body: JSON.stringify({ type: 'sleep', payload: { ms: Number(values.ms), failRate: Number(values['fail-rate']) } }),

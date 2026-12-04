@@ -5,6 +5,7 @@ import { createRedis } from '../src/redis.js';
 import { createApp } from '../src/api.js';
 import { loadConfig, type Config } from '../src/config.js';
 import { JobRepo } from '../src/db.js';
+import { ApiMetrics } from '../src/metrics.js';
 import type { JobDefinition } from '../src/jobs/handlers.js';
 import { Queue } from '../src/queue.js';
 import type { JobRow } from '../src/types.js';
@@ -32,6 +33,7 @@ export class Harness {
   readonly redis: Redis;
   readonly repo: JobRepo;
   readonly queue: Queue;
+  readonly apiMetrics: ApiMetrics;
   readonly workers: Worker[] = [];
   private server?: ReturnType<ReturnType<typeof createApp>['listen']>;
   baseUrl = '';
@@ -43,12 +45,13 @@ export class Harness {
     this.redis = createRedis(config.redisUrl);
     this.repo = JobRepo.connect(config.databaseUrl);
     this.queue = new Queue(this.redis, config.keyPrefix, config.consumerGroup);
+    this.apiMetrics = new ApiMetrics(this.queue);
   }
 
   async setup(): Promise<this> {
     await this.repo.migrate();
     await this.queue.init();
-    const app = createApp({ config: this.config, queue: this.queue, repo: this.repo, registry: this.registry });
+    const app = createApp({ config: this.config, queue: this.queue, repo: this.repo, registry: this.registry, metrics: this.apiMetrics });
     await new Promise<void>((resolve) => {
       this.server = app.listen(0, () => resolve());
     });
