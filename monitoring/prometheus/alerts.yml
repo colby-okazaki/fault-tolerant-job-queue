@@ -1,0 +1,25 @@
+groups:
+  - name: job-queue
+    rules:
+      - alert: DeadLetterQueueGrowing
+        expr: delta(jq_queue_depth{state="dead_letter"}[10m]) > 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: "Jobs are being dead-lettered"
+          description: "The dead-letter queue grew by {{ $value }} in the last 10 minutes. Check GET /dlq for the errors."
+
+      - alert: BacklogNotDraining
+        expr: jq_queue_depth{state="ready"} > 1000 and deriv(jq_queue_depth{state="ready"}[5m]) >= 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Ready backlog above 1,000 and not shrinking"
+          description: "Workers are not keeping up. Scale with `docker compose up --scale worker=N`."
+
+      - alert: NoWorkersUp
+        expr: count(up{job="worker"} == 1) == 0 or absent(up{job="worker"})
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "No worker is reachable"

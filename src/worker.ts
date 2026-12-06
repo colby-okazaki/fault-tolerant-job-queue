@@ -4,6 +4,7 @@ import type { Config } from './config.js';
 import type { JobRepo } from './db.js';
 import { NonRetryableError, type JobDefinition } from './jobs/handlers.js';
 import { logger } from './logger.js';
+import { WorkerMetrics, type Outcome } from './metrics.js';
 import type { Queue, StreamMessage } from './queue.js';
 import type { JobEnvelope } from './types.js';
 
@@ -17,9 +18,9 @@ export interface WorkerDeps {
   registry: Record<string, JobDefinition>;
   /** Called at the "crash point" when chaos fires. Default: kill the process. */
   crash?: () => never;
+  /** Prometheus metrics for this worker. Default: a fresh registry. */
+  metrics?: WorkerMetrics;
 }
-
-type Outcome = 'succeeded' | 'retrying' | 'failed' | 'duplicate' | 'locked' | 'crashed';
 
 export class Worker {
   private running = false;
@@ -27,15 +28,20 @@ export class Worker {
   private conns: Redis[] = [];
   private timers: NodeJS.Timeout[] = [];
   private maintenanceBusy = false;
+  /** Redis clock minus this process's clock, so queue-wait times use Redis time like the scheduler does. */
+  private clockOffsetMs = 0;
   readonly id: string;
+  readonly metrics: WorkerMetrics;
 
   constructor(private deps: WorkerDeps) {
     this.id = deps.config.workerId;
+    this.metrics = deps.metrics ?? new WorkerMetrics(this.id);
   }
 
   async start(): Promise<void> {
     const { config, queue } = this.deps;
     await queue.init();
+    await this.syncClock();
     this.running = true;
 
     for (let i = 0; i < config.concurrency; i++) {
@@ -49,6 +55,7 @@ export class Worker {
     void this.reclaimOrphans();
     this.timers.push(setInterval(() => void this.promote(), config.promoteIntervalMs));
     this.timers.push(setInterval(() => void this.reclaimOrphans(), config.claimIntervalMs));
+    this.timers.push(setInterval(() => void this.syncClock(), 60_000));
     logger.info({ worker: this.id, concurrency: config.concurrency }, 'worker started');
   }
 
@@ -66,12 +73,20 @@ export class Worker {
     while (this.running) {
       try {
         const msgs = await queue.read(conn, consumer, 1, config.blockMs);
-        for (const m of msgs) await this.process(m, consumer);
+        for (const m of msgs) await this.process(m, consumer, { fresh: true });
       } catch (err) {
         if (!this.running) break;
         logger.error({ err, consumer }, 'consume loop error');
         await new Promise((r) => setTimeout(r, 500));
       }
+    }
+  }
+
+  private async syncClock(): Promise<void> {
+    try {
+      this.clockOffsetMs = (await this.deps.queue.redisTimeMs()) - Date.now();
+    } catch (err) {
+      logger.warn({ err }, 'could not read Redis clock; queue-wait metric uses local time');
     }
   }
 
@@ -99,6 +114,7 @@ export class Worker {
       const msgs = await queue.reclaim(consumer, config.claimIdleMs);
       for (const m of msgs) {
         await queue.incr('redeliveries');
+        this.metrics.reclaimed.inc();
         const deliveries = await queue.deliveryCount(m.msgId);
         if (deliveries > config.maxDeliveries) {
           // Poison pill: something about this job kills workers. Stop the loop.
@@ -107,6 +123,7 @@ export class Worker {
           await queue.deadLetter(m.msgId, job ? { ...job, lastError, failedAt: Date.now() } : { raw: m.fields, lastError, failedAt: Date.now() });
           if (job) await this.deps.repo.transition(job.id, 'failed', job.attempt, { worker: this.id, error: lastError });
           await queue.incr('failed');
+          this.metrics.processed.inc({ type: job?.type ?? 'unknown', outcome: 'failed' });
           continue;
         }
         logger.warn({ msgId: m.msgId, deliveries }, 'reclaimed orphaned message');
@@ -130,8 +147,25 @@ export class Worker {
     }
   }
 
-  /** Process one delivery. Public so tests can drive it directly. */
-  async process(m: StreamMessage, consumer: string): Promise<Outcome> {
+  /**
+   * Process one delivery and record its outcome. Public so tests can drive it
+   * directly. `fresh` means a first delivery read from the stream (not a
+   * reclaim), whose stream ID timestamp is when it became ready: only those
+   * count toward the queue-wait histogram.
+   */
+  async process(m: StreamMessage, consumer: string, opts: { fresh?: boolean } = {}): Promise<Outcome> {
+    const type = this.decode(m)?.type ?? 'unknown';
+    if (opts.fresh) {
+      const readyAtMs = Number(m.msgId.split('-')[0]);
+      const waitSec = (Date.now() + this.clockOffsetMs - readyAtMs) / 1000;
+      if (Number.isFinite(waitSec)) this.metrics.queueWait.observe({ type }, Math.max(0, waitSec));
+    }
+    const outcome = await this.processDelivery(m, consumer, type);
+    this.metrics.processed.inc({ type, outcome });
+    return outcome;
+  }
+
+  private async processDelivery(m: StreamMessage, consumer: string, type: string): Promise<Outcome> {
     const { queue, repo, config, registry } = this.deps;
     const job = this.decode(m);
     if (!job) {
@@ -182,9 +216,11 @@ export class Worker {
       try {
         result = await this.runHandler(job, registry[job.type]);
       } catch (err) {
+        this.metrics.duration.observe({ type }, (performance.now() - started) / 1000);
         return await this.onFailure(m.msgId, job, err as Error, consumer);
       }
       const durationMs = Math.round(performance.now() - started);
+      this.metrics.duration.observe({ type }, durationMs / 1000);
 
       // 3. Record success BEFORE acking. If we die after this line, the
       //    redelivered message hits the check in step 1 instead of re-running.

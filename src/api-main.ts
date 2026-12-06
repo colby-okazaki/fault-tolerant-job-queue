@@ -4,6 +4,7 @@ import { loadConfig } from './config.js';
 import { JobRepo } from './db.js';
 import { registry } from './jobs/handlers.js';
 import { logger } from './logger.js';
+import { ApiMetrics } from './metrics.js';
 import { Queue } from './queue.js';
 
 const config = loadConfig();
@@ -13,7 +14,8 @@ await repo.migrate();
 const queue = new Queue(redis, config.keyPrefix, config.consumerGroup);
 await queue.init();
 
-const server = createApp({ config, queue, repo, registry }).listen(config.port, () => {
+const metrics = new ApiMetrics(queue, true);
+const server = createApp({ config, queue, repo, registry, metrics }).listen(config.port, () => {
   logger.info({ port: config.port }, 'api listening');
 });
 

@@ -2,7 +2,7 @@
 
 A distributed background job processing system built on **Redis Streams** and **PostgreSQL**. An HTTP API accepts jobs, and a pool of worker processes runs them with automatic retries, exponential backoff, a dead-letter queue, crash recovery, and idempotent processing.
 
-**Stack:** TypeScript · Node.js · Express · Redis 7 (Streams, consumer groups, Lua) · PostgreSQL 17 · Docker Compose · Vitest · GitHub Actions
+**Stack:** TypeScript · Node.js · Express · Redis 7 (Streams, consumer groups, Lua) · PostgreSQL 17 · Prometheus · Grafana · Docker Compose · Vitest · GitHub Actions
 
 ```
                     POST /jobs
@@ -20,6 +20,8 @@ A distributed background job processing system built on **Redis Streams** and **
                         │ XREADGROUP / XAUTOCLAIM                      │
                         ▼                                              │
               worker 1 · worker 2 · worker N  ─────────────────────────┘
+
+  Prometheus scrapes /metrics from the API and from every worker → Grafana dashboard
 ```
 
 ## Quick start
@@ -28,7 +30,7 @@ A distributed background job processing system built on **Redis Streams** and **
 docker compose up --build --scale worker=3
 ```
 
-That brings up Redis, Postgres, the API on `:3000`, three workers, and a deliberately flaky webhook receiver on `:4000` that fails 30% of requests.
+That brings up Redis, Postgres, the API on `:3000`, three workers, a deliberately flaky webhook receiver on `:4000` that fails 30% of requests, **Prometheus** on `:9090` and a **Grafana** dashboard on [`localhost:3001`](http://localhost:3001) (no login needed).
 
 ```bash
 # A synthetic job that fails its first two attempts, then succeeds
@@ -56,6 +58,8 @@ curl -s -XPOST localhost:3000/dlq/<id>/replay
 | `GET` | `/stats` | Ready / in-flight / delayed / dead-lettered counts and processing counters. |
 | `GET` | `/dlq` | List dead-lettered jobs with their last error. |
 | `POST` | `/dlq/:id/replay` | Move a job out of the DLQ and back onto the queue with a fresh attempt budget. |
+| `GET` | `/metrics` | Prometheus metrics (workers serve their own on `METRICS_PORT`). |
+| `GET` | `/health` | Checks Redis and Postgres. |
 | `GET` | `/health` | Checks Redis and Postgres. |
 
 Job types live in [`src/jobs/handlers.ts`](src/jobs/handlers.ts). Each one is a zod schema plus a `run` function. The API validates payloads against the schema before accepting a job, so bad input returns a `400` instead of burning through retries.
@@ -138,6 +142,8 @@ An earlier version used a fixed 60-second lease with no heartbeat. The chaos ben
 
 On `SIGTERM` a worker stops reading new messages, finishes in-flight jobs, and then exits (graceful shutdown).
 
+**Known limitation: timed-out handlers.** When a handler exceeds `JOB_TIMEOUT_MS`, the worker aborts it through its `AbortSignal`, schedules a retry and releases the lease. A handler that ignores the signal keeps running in the background, so for a while it can overlap with its own retry. Both built-in job types honour the signal (`fetch` and the sleep timer are cancelled), so this only affects custom handlers that don't. Fixing it fully would mean running handlers in a separate process that can be killed.
+
 ### Rate limiting
 
 `POST /jobs` is limited per client, so one runaway producer can't flood the queue and starve everyone else. Reads (`GET /jobs`, `/stats`) aren't limited.
@@ -149,6 +155,39 @@ On `SIGTERM` a worker stops reading new messages, finishes in-flight jobs, and t
 - **Client feedback.** Responses carry `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`. A rejection is a `429` with `Retry-After`, so well-behaved clients (like `scripts/bench.ts`) back off for exactly as long as needed.
 - **Fails open.** If Redis can't be reached, the limiter allows the request and logs. The enqueue fails anyway in that case, with a clearer error.
 - **Client identity.** The `X-Client-Id` header, falling back to source IP. In production this would come from an authenticated API key, because a client choosing its own ID could rotate it to dodge the limit.
+
+### Observability
+
+![Grafana dashboard during a load test and a chaos run](docs/grafana-dashboard.png)
+
+The API and every worker expose Prometheus metrics. Prometheus scrapes them every 5 seconds, and Grafana loads a ready-made dashboard from files in `monitoring/`, so `docker compose up` needs no manual setup.
+
+| Metric | Type | From | What it answers |
+|---|---|---|---|
+| `jq_jobs_processed_total{type, outcome}` | counter | workers | Throughput and success rate. `outcome` is `succeeded`, `retrying`, `failed`, `duplicate` (redelivery skipped), `locked` or `crashed` |
+| `jq_job_duration_seconds{type}` | histogram | workers | How long handlers take (p50 / p95 / p99) |
+| `jq_job_queue_wait_seconds{type}` | histogram | workers | How long a ready job waits before a worker picks it up |
+| `jq_reclaimed_messages_total` | counter | workers | How often a dead worker's jobs are taken over |
+| `jq_queue_depth{state}` | gauge | API | Ready, in-flight, delayed and dead-lettered jobs, read live from Redis on each scrape |
+| `jq_jobs_enqueued_total{type}` | counter | API | Intake rate |
+| `jq_rate_limited_total` | counter | API | Requests rejected with `429` |
+| `jq_http_requests_total{method, route, status}` | counter | API | Traffic and error rates per endpoint |
+
+Design choices worth knowing:
+
+- **Workers are found automatically.** Prometheus uses Docker's DNS, which returns one address per worker replica, so `--scale worker=10` is picked up without changing any config.
+- **Queue depth comes from the API only.** It describes shared Redis state, so if every worker reported it, the dashboard would show the same backlog N times.
+- **Requests are labelled by route pattern** (`/jobs/:id`), never the raw URL. Putting job IDs in labels would create a new time series for every job and eventually overwhelm Prometheus. A test checks that no job ID leaks into the labels.
+- **Queue wait uses the Redis clock**, like the scheduler does. A stream entry's ID is the Redis timestamp of when it became ready, and each worker measures its offset from Redis time once a minute, so clock drift between machines doesn't distort the number. Jobs taken over from a dead worker are left out, because their wait mostly reflects the crash.
+- **Each process has its own metrics registry**, not prom-client's global one, so tests can run several workers in one process without their counters mixing.
+
+Alert rules (`monitoring/prometheus/alerts.yml`, visible at `localhost:9090/alerts`):
+
+| Alert | Fires when |
+|---|---|
+| `DeadLetterQueueGrowing` | The dead-letter queue grew in the last 10 minutes |
+| `BacklogNotDraining` | More than 1,000 ready jobs and the backlog isn't shrinking for 5 minutes |
+| `NoWorkersUp` | Prometheus can't reach any worker for 1 minute |
 
 ### Persistence
 
@@ -233,6 +272,14 @@ Integration tests run against real Redis and Postgres (each test uses its own ke
 - rate limiting: burst then `429` with `Retry-After`, refill over time, per-client isolation, reads not limited
 - **two API instances racing on one client share a single limit**
 - a client hammering the limiter is held to the sustained rate, and idle buckets expire
+- the rate limiter lets requests through if Redis is unreachable (fails open)
+- metrics: outcomes, handler duration and queue wait are recorded; duplicates and reclaims are counted; `/metrics` reports live queue depth; **job IDs never become metric labels**
+- the real `webhook.deliver` job: 5xx and 429 are retried with the job ID as `Idempotency-Key`; other 4xx go straight to the DLQ
+- a handler that exceeds the timeout is aborted and retried
+- graceful shutdown finishes the in-flight job before returning
+- API error paths (bad or unknown job ID, replaying a job that isn't dead-lettered) and config validation
+
+41 tests in total.
 
 CI runs typecheck, tests (with Redis and Postgres service containers), and a Docker build on every push.
 
@@ -252,6 +299,8 @@ CI runs typecheck, tests (with Redis and Postgres service containers), and a Doc
 | `DONE_TTL_SEC` | `86400` | Redis idempotency marker lifetime |
 | `RATE_LIMIT_PER_SEC` | `100` | Sustained `POST /jobs` rate per client. `0` disables the limit |
 | `RATE_LIMIT_BURST` | `200` | Burst size (token bucket capacity) |
+| `CLAIM_INTERVAL_MS` | `5000` | How often each worker looks for orphaned messages |
+| `METRICS_PORT` | `9100` | Worker `/metrics` port (the API serves `/metrics` on `PORT`) |
 | `CHAOS_CRASH_RATE` | `0` | Demo only: crash after done, before ACK |
 
 ## Project layout
@@ -264,17 +313,11 @@ src/
   db.ts           Postgres schema, state transitions, history
   backoff.ts      exponential backoff with jitter
   rateLimit.ts    Redis token-bucket rate limiter + Express middleware
+  metrics.ts      Prometheus metrics for the API and workers
   jobs/handlers.ts  job type definitions
   sink.ts         flaky webhook receiver for demos
 scripts/bench.ts  load test + metrics
 test/             integration tests
+monitoring/       Prometheus config and alert rules, Grafana provisioning and dashboard
+docs/             screenshots
 ```
-
-## Roadmap
-
-Tracked in [milestones](https://github.com/colby-okazaki/fault-tolerant-job-queue/milestones):
-
-- **Week 1:** per-client rate limiting on `POST /jobs` with a Redis token bucket ([#1](https://github.com/colby-okazaki/fault-tolerant-job-queue/issues/1))
-- **Week 2:** Prometheus metrics ([#2](https://github.com/colby-okazaki/fault-tolerant-job-queue/issues/2)) and a Grafana dashboard ([#3](https://github.com/colby-okazaki/fault-tolerant-job-queue/issues/3))
-- **Week 3:** transactional outbox to close the enqueue dual-write gap ([#4](https://github.com/colby-okazaki/fault-tolerant-job-queue/issues/4)), job cancellation ([#5](https://github.com/colby-okazaki/fault-tolerant-job-queue/issues/5))
-- **Week 4:** AWS deploy on ECS, ElastiCache and RDS ([#6](https://github.com/colby-okazaki/fault-tolerant-job-queue/issues/6)), refreshed benchmarks ([#7](https://github.com/colby-okazaki/fault-tolerant-job-queue/issues/7))

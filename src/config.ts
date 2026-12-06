@@ -4,6 +4,8 @@ export interface Config {
   redisUrl: string;
   databaseUrl: string;
   port: number;
+  /** Port for a worker's Prometheus /metrics endpoint. The API serves /metrics on `port`. */
+  metricsPort: number;
   /** Prefix for every Redis key, so tests / environments can share one Redis. */
   keyPrefix: string;
   consumerGroup: string;
@@ -54,6 +56,7 @@ export function loadConfig(overrides: Partial<Config> = {}): Config {
     redisUrl: process.env.REDIS_URL ?? 'redis://localhost:6379',
     databaseUrl: process.env.DATABASE_URL ?? 'postgres://jobs:jobs@localhost:5432/jobs',
     port: num('PORT', 3000),
+    metricsPort: num('METRICS_PORT', 9100),
     keyPrefix: process.env.KEY_PREFIX ?? 'jq',
     consumerGroup: process.env.CONSUMER_GROUP ?? 'workers',
     workerId: process.env.WORKER_ID ?? `${os.hostname()}-${process.pid}`,
