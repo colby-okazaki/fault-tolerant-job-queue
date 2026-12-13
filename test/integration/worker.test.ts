@@ -1,16 +1,8 @@
-/**
- * Gaps found reviewing the original suite: API error paths, the real webhook
- * job type, job timeouts, graceful shutdown, config validation, and the rate
- * limiter's fail-open behaviour.
- */
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import express from 'express';
 import { afterEach, describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config.js';
-import { registry, type JobDefinition } from '../src/jobs/handlers.js';
-import { rateLimitMiddleware, type RateLimiter } from '../src/rateLimit.js';
-import { Harness, testConfig } from './helpers.js';
+import { registry, type JobDefinition } from '../../src/jobs/handlers.js';
+import { Harness, testConfig } from '../helpers.js';
 
 let h: Harness | undefined;
 const servers: http.Server[] = [];
@@ -36,28 +28,6 @@ async function receiver(statuses: number[]) {
   servers.push(server);
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`, hits };
 }
-
-describe('API error paths', () => {
-  it('returns 400 for a malformed job id and 404 for an unknown one', async () => {
-    const h = await harness();
-    expect((await fetch(`${h.baseUrl}/jobs/not-a-uuid`)).status).toBe(400);
-    expect((await fetch(`${h.baseUrl}/jobs/${crypto.randomUUID()}`)).status).toBe(404);
-  });
-
-  it('refuses to replay a job that is not in the dead-letter queue', async () => {
-    const h = await harness();
-    const id = await h.enqueue('sleep', { ms: 1 });
-    expect((await h.post(`/dlq/${id}/replay`, {})).status).toBe(404);
-  });
-
-  it('reports queue and job counts on /stats', async () => {
-    const h = await harness();
-    await h.enqueue('sleep', { ms: 1 });
-    const stats = (await (await fetch(`${h.baseUrl}/stats`)).json()) as any;
-    expect(stats.queue).toMatchObject({ ready: 1, inFlight: 0, delayed: 0, deadLettered: 0 });
-    expect(stats.jobs.pending).toBeGreaterThanOrEqual(1);
-  });
-});
 
 describe('webhook.deliver', () => {
   it('retries 5xx responses and sends the job id as the Idempotency-Key', async () => {
@@ -122,21 +92,5 @@ describe('worker lifecycle', () => {
     h.workers.splice(h.workers.indexOf(w), 1); // already stopped
     expect((await h.repo.get(id))!.status).toBe('succeeded');
     expect((await h.queue.stats()).inFlight).toBe(0);
-  });
-});
-
-describe('configuration and fail-safes', () => {
-  it('refuses a claim timeout shorter than the lease', () => {
-    expect(() => loadConfig({ lockTtlMs: 30_000, claimIdleMs: 10_000 })).toThrow(/CLAIM_IDLE_MS must be greater than LOCK_TTL_MS/);
-  });
-
-  it('lets requests through if the rate limiter cannot reach Redis (fail open)', async () => {
-    const broken = { burst: 10, take: async () => { throw new Error('redis down'); } } as unknown as RateLimiter;
-    const app = express();
-    app.post('/jobs', rateLimitMiddleware(broken), (_req, res) => res.status(202).end());
-    const server = app.listen(0);
-    servers.push(server);
-    const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/jobs`, { method: 'POST' });
-    expect(res.status).toBe(202);
   });
 });

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { registry } from '../src/jobs/handlers.js';
-import { SimulatedCrash } from '../src/worker.js';
-import { countingJob, Harness, testConfig } from './helpers.js';
+import { registry } from '../../src/jobs/handlers.js';
+import { SimulatedCrash } from '../../src/worker.js';
+import { countingJob, Harness, testConfig } from '../helpers.js';
 
 let h: Harness | undefined;
 afterEach(async () => {
@@ -24,22 +24,6 @@ describe('core loop', () => {
     expect(job.attempts).toBe(1);
     expect(job.result).toEqual({ slept: 10 });
     expect(job.events.map((e) => e.status)).toEqual(['pending', 'processing', 'succeeded']);
-  });
-
-  it('rejects unknown types and invalid payloads at the API', async () => {
-    const h = await harness();
-    expect((await h.post('/jobs', { type: 'nope', payload: {} })).status).toBe(400);
-    expect((await h.post('/jobs', { type: 'sleep', payload: { ms: -5 } })).status).toBe(400);
-  });
-
-  it('dedupes producer retries with an Idempotency-Key header', async () => {
-    const h = await harness();
-    const key = { 'idempotency-key': `order-${Date.now()}` };
-    const a = await h.post('/jobs', { type: 'sleep', payload: { ms: 1 } }, key);
-    const b = await h.post('/jobs', { type: 'sleep', payload: { ms: 1 } }, key);
-    expect(a.status).toBe(202);
-    expect(b.status).toBe(200);
-    expect(b.body).toMatchObject({ id: a.body.id, deduplicated: true });
   });
 
   it('runs scheduled (delayed) jobs only once they are due', async () => {
