@@ -59,17 +59,19 @@ const webhookJob: JobDefinition<{ url: string; event: string; data: unknown; hea
     headers: z.record(z.string(), z.string()).default({}),
   }),
   async run(p, ctx) {
+    // Headers is case-insensitive, so a caller's own "Idempotency-Key" gets
+    // replaced by the job ID rather than merged into "theirs, ours".
+    const headers = new Headers({ 'content-type': 'application/json' });
+    for (const [name, value] of Object.entries(p.headers)) headers.set(name, value);
+    headers.set('idempotency-key', ctx.jobId);
+    headers.set('x-attempt', String(ctx.attempt));
+
     let res: Response;
     try {
       res = await fetch(p.url, {
         method: 'POST',
         signal: ctx.signal,
-        headers: {
-          'content-type': 'application/json',
-          ...p.headers,
-          'idempotency-key': ctx.jobId,
-          'x-attempt': String(ctx.attempt),
-        },
+        headers,
         body: JSON.stringify({ id: ctx.jobId, event: p.event, data: p.data }),
       });
     } catch (err) {

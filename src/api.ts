@@ -19,6 +19,8 @@ export interface ApiDeps {
   metrics?: ApiMetrics;
 }
 
+const BODY_LIMIT = '256kb';
+
 const EnqueueBody = z.object({
   type: z.string().min(1),
   payload: z.unknown().default({}),
@@ -29,12 +31,26 @@ const EnqueueBody = z.object({
 
 const UUID = z.string().uuid();
 
+/**
+ * Express and its body parser report bad requests (broken JSON, oversized body,
+ * undecodable URL) as errors carrying a 4xx `status`. Those are the client's
+ * mistake, so pass the status on instead of answering 500.
+ */
+function clientError(err: unknown): { status: number; message: string } | undefined {
+  if (!(err instanceof Error)) return undefined;
+  const { status, type } = err as Error & { status?: unknown; type?: unknown };
+  if (typeof status !== 'number' || status < 400 || status > 499) return undefined;
+  if (type === 'entity.parse.failed') return { status, message: 'request body is not valid JSON' };
+  if (type === 'entity.too.large') return { status, message: `request body exceeds ${BODY_LIMIT}` };
+  return { status, message: err.message };
+}
+
 export function createApp({ config, queue, repo, registry, metrics = new ApiMetrics(queue) }: ApiDeps) {
   const app = express();
-  app.use(express.json({ limit: '256kb' }));
 
   // Count every request by its route pattern (e.g. /jobs/:id), never the raw
-  // URL, so job IDs don't explode the number of time series.
+  // URL, so job IDs don't explode the number of time series. Registered before
+  // the body parser so requests it rejects are counted too.
   app.use((req, res, next) => {
     res.on('finish', () => {
       const route = req.route?.path ? `${req.baseUrl}${req.route.path}` : 'unmatched';
@@ -42,6 +58,8 @@ export function createApp({ config, queue, repo, registry, metrics = new ApiMetr
     });
     next();
   });
+
+  app.use(express.json({ limit: BODY_LIMIT }));
 
   app.get('/metrics', async (_req, res) => {
     res.type(metrics.registry.contentType).send(await metrics.registry.metrics());
@@ -132,6 +150,8 @@ export function createApp({ config, queue, repo, registry, metrics = new ApiMetr
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof z.ZodError) return res.status(400).json({ error: 'invalid request', issues: err.issues });
+    const rejected = clientError(err);
+    if (rejected) return res.status(rejected.status).json({ error: rejected.message });
     logger.error({ err }, 'unhandled api error');
     res.status(500).json({ error: 'internal error' });
   });

@@ -29,7 +29,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
-      - run: npm test
+      - run: npm run test:unit
+      - run: npm run test:api
+      - run: npm run test:integration
 
   docker:
     runs-on: ubuntu-latest

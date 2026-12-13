@@ -251,10 +251,19 @@ The throughput benchmarks above were taken with rate limiting off (`RATE_LIMIT_P
 
 ```bash
 docker compose up -d redis postgres
-npm test
+npm test                   # everything
+npm run test:unit          # no Docker needed, under a second
+npm run test:api
+npm run test:integration
 ```
 
-Integration tests run against real Redis and Postgres (each test uses its own key prefix). They cover:
+| Group | Tests | What it checks |
+|---|---|---|
+| `test/unit` | 23 | Backoff math, config parsing, client identification for rate limiting, webhook error classification. No Redis or Postgres. |
+| `test/api` | 29 | Status codes, response bodies and headers for each endpoint, over HTTP. |
+| `test/integration` | 24 | Workers running against real Redis and Postgres: retries, crash recovery, duplicate delivery. |
+
+API and integration tests use real Redis and Postgres, and each test has its own key prefix. Together the suite covers:
 
 - end-to-end success with a full event history
 - producer idempotency (`Idempotency-Key`)
@@ -277,9 +286,11 @@ Integration tests run against real Redis and Postgres (each test uses its own ke
 - the real `webhook.deliver` job: 5xx and 429 are retried with the job ID as `Idempotency-Key`; other 4xx go straight to the DLQ
 - a handler that exceeds the timeout is aborted and retried
 - graceful shutdown finishes the in-flight job before returning
-- API error paths (bad or unknown job ID, replaying a job that isn't dead-lettered) and config validation
+- API error paths: broken JSON (`400`), oversized body (`413`), out-of-range fields, bad or unknown job ID, replaying a job that isn't dead-lettered, Redis failing mid-enqueue (`503`)
+- a webhook job always sends its job ID as the `Idempotency-Key`, even if the caller supplies a different one
+- config validation
 
-41 tests in total.
+76 tests in total.
 
 CI runs typecheck, tests (with Redis and Postgres service containers), and a Docker build on every push.
 
@@ -317,7 +328,7 @@ src/
   jobs/handlers.ts  job type definitions
   sink.ts         flaky webhook receiver for demos
 scripts/bench.ts  load test + metrics
-test/             integration tests
+test/             unit, API and integration tests
 monitoring/       Prometheus config and alert rules, Grafana provisioning and dashboard
 docs/             screenshots
 ```
