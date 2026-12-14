@@ -152,6 +152,38 @@ describe('idempotency under duplicate delivery', () => {
     expect(stats.counters.redeliveries).toBe(1);
   });
 
+  it('a crash between recording success in Postgres and in Redis does not strand the job', async () => {
+    const counter = countingJob();
+    const h = await harness({ count: counter.def });
+    // Finishing a job takes two writes: the Postgres row and the Redis done
+    // marker. Die right after whichever comes first.
+    let writes = 0;
+    const dieAfterFirstWrite = () => {
+      if (++writes === 1) throw new SimulatedCrash();
+    };
+    const markDone = h.queue.markDone.bind(h.queue);
+    const transition = h.repo.transition.bind(h.repo);
+    vi.spyOn(h.queue, 'markDone').mockImplementation(async (...args) => {
+      await markDone(...args);
+      dieAfterFirstWrite();
+    });
+    vi.spyOn(h.repo, 'transition').mockImplementation(async (...args) => {
+      const out = await transition(...args);
+      if (args[1] === 'succeeded') dieAfterFirstWrite();
+      return out;
+    });
+
+    const w = await h.startWorker('w1', { config: { concurrency: 1 } });
+    const id = await h.enqueue('count', {});
+    await expect.poll(() => writes).toBe(1);
+    await new Promise((r) => setTimeout(r, 150)); // past claimIdleMs
+    await w.reclaimOrphans();
+
+    expect((await h.queue.stats()).inFlight).toBe(0);
+    expect(await h.repo.get(id)).toMatchObject({ status: 'succeeded', result: { ok: true } });
+    expect(counter.runs.get(id)).toBe(1);
+  });
+
   it('never reclaims a slow job while its worker is alive and heartbeating', async () => {
     const h = await harness();
     await h.startWorker('slow', { config: { concurrency: 1 } });

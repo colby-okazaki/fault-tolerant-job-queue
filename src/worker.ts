@@ -177,8 +177,8 @@ export class Worker {
 
     // 1. Idempotency check. At-least-once delivery means we WILL see some jobs
     //    twice (reclaim after a crash, a retry that raced an ack, a manual
-    //    replay). Redis is the fast path; Postgres covers markers past their TTL.
-    if ((await queue.isDone(job.id)) || (await repo.isSucceeded(job.id))) {
+    //    replay). This is the fast path; step 2 checks again, properly.
+    if (await queue.isDone(job.id)) {
       await queue.ack(m.msgId);
       await queue.incr('duplicates_skipped');
       log.warn('duplicate delivery of completed job, skipping');
@@ -205,7 +205,9 @@ export class Worker {
     try {
       // Re-check under the lease: another worker may have finished the job
       // and released the lock between our step-1 check and our SET NX.
-      if (await queue.isDone(job.id)) {
+      // Postgres has the final say: it covers markers past their TTL, and a
+      // worker that died after its success was saved but before setting one.
+      if ((await queue.isDone(job.id)) || (await repo.isSucceeded(job.id))) {
         await queue.ack(m.msgId);
         await queue.incr('duplicates_skipped');
         return 'duplicate';
@@ -222,10 +224,12 @@ export class Worker {
       const durationMs = Math.round(performance.now() - started);
       this.metrics.duration.observe({ type }, durationMs / 1000);
 
-      // 3. Record success BEFORE acking. If we die after this line, the
-      //    redelivered message hits the check in step 1 instead of re-running.
-      await queue.markDone(job.id, config.doneTtlSec);
+      // 3. Record success BEFORE acking, so if we die past this point the
+      //    redelivered message is skipped instead of re-run. Postgres goes
+      //    first: the marker must never exist without the saved result, or the
+      //    redelivery is skipped and the row says "processing" forever.
       await repo.transition(job.id, 'succeeded', job.attempt, { worker: consumer, result: result ?? null, durationMs });
+      await queue.markDone(job.id, config.doneTtlSec);
       await queue.incr('succeeded');
       if (job.attempt > 1) await queue.incr('succeeded_after_retry');
 

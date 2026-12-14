@@ -122,10 +122,10 @@ The defenses, in layers:
 | Layer | Mechanism | Covers |
 |---|---|---|
 | Producer | `Idempotency-Key` header, enforced by a unique index in Postgres. A repeated POST returns the original job. | Client retries (3) |
-| Completion marker | After success the worker sets `jq:done:<id>` **before** acking. Every delivery checks it first, and acks and skips if present. Postgres `status = 'succeeded'` is the durable fallback once the marker's TTL expires. | Crash between finish and ack (1), replays (4) |
+| Completion marker | After success the worker saves `status = 'succeeded'` and the result in Postgres, then sets `jq:done:<id>` in Redis, and only then acks. Every delivery checks the marker first, and acks and skips if it's there. Postgres is the source of truth: it covers an expired marker, and a crash before the marker was set. | Crash between finish and ack (1), replays (4) |
 | Execution lease | `SET jq:lock:<id> <owner> NX PX <ttl>` before running. If another live worker holds it, leave the message alone. Released with a compare-and-delete Lua script so a worker can't delete a lease it already lost. | Concurrent execution by a slow worker (2) |
-| Check, lock, check | The done-marker is checked again **after** taking the lease. Without that second check, worker B could check, then A finishes and releases, then B takes the lease and runs the job again. | Race between the first two layers |
-| Downstream | `webhook.deliver` sends the job ID as an `Idempotency-Key` header, and the sink dedupes on it. | Crash *after* the side effect but *before* the done-marker is written |
+| Check, lock, check | The marker and Postgres are both checked **after** taking the lease. Without that second check, worker B could check, then A finishes and releases, then B takes the lease and runs the job again. | Race between the first two layers |
+| Downstream | `webhook.deliver` sends the job ID as an `Idempotency-Key` header, and the sink dedupes on it. | Crash *after* the side effect but *before* success is recorded |
 
 That last row is the honest limit: a worker can't atomically "do the side effect" and "record that it did it" unless both live in the same transactional system. Exactly-once *effects* across a network boundary need the receiver's cooperation. Inside this system the guarantee is at-least-once delivery with effectively-once processing.
 
@@ -139,6 +139,8 @@ Every worker runs `XAUTOCLAIM` on startup and every 5 seconds, claiming messages
 - A dead worker stops heartbeating. Its lease expires within `LOCK_TTL_MS` (15s) and its messages become claimable after `CLAIM_IDLE_MS` (30s). Config validation requires `CLAIM_IDLE_MS > LOCK_TTL_MS`, so by the time a message is reclaimed, the dead worker's lease is already gone.
 
 An earlier version used a fixed 60-second lease with no heartbeat. The chaos benchmark caught the problem: when a worker crashed, its *other* in-flight jobs were reclaimed every few seconds, found the dead worker's lease still held, and each attempt counted as another delivery. After 10 of those the poison-pill check dead-lettered perfectly healthy jobs.
+
+A later version had a smaller hole, which took 50,000 jobs to show up. It set the Redis marker *before* saving the result in Postgres. A worker killed between those two writes left a job that every later delivery skipped as done, while its row said `processing` forever. Writing to Postgres first fixes it: 21 stuck jobs before, 0 after, in the same test.
 
 On `SIGTERM` a worker stops reading new messages, finishes in-flight jobs, and then exits (graceful shutdown).
 
@@ -197,28 +199,37 @@ Redis holds the queue. Postgres holds the system of record: `jobs` (current stat
 
 ## Benchmarks
 
-Local run on a laptop (Docker Desktop, 3 workers × 4 consumers, `sleep` jobs of 20 ms):
+Local runs on a laptop (Apple M3, Docker Desktop), so treat these as relative rather than absolute. Jobs sleep for 20 ms.
 
-| Scenario | Result |
-|---|---|
-| Enqueue rate (API accepting jobs) | ~2,800 jobs/s |
-| 2,000 jobs, 20% random transient failure rate | **116 jobs/s** end to end, 17.2 s wall time |
-| Jobs that needed at least one retry | 412 of 2,000 |
-| Retry success rate (eventually succeeded after failing) | **99.5%**, remaining 2 dead-lettered after 5 attempts |
-| p95 handler duration | 23 ms |
-| p95 queue-to-done latency, first-try jobs | 3.5 s (the backlog drains at worker capacity) |
+**Scaling:** 4 consumers per worker, no failures. Each figure is the median of 4 runs, on a machine that was also doing other work.
 
-**Chaos run:** 2,000 jobs, with each job having a 0.5% chance of killing its worker right after the job completes but before the ACK. Docker restarts the dead workers.
+| Workers | Throughput | Speedup |
+|---|---|---|
+| 1 (4,000 jobs) | 158 jobs/s | 1x |
+| 8 (15,000 jobs) | **947 jobs/s** | **6.0x** |
+
+**Failures and retries:** 2,000 jobs with a 20% random failure rate, 3 workers.
 
 | Metric | Result |
 |---|---|
-| Worker crashes during the run | 10 |
-| Messages reclaimed from dead workers | 29 |
-| Redeliveries of already-completed jobs caught by idempotency | **22** |
-| Jobs completed more than once | **0** |
-| Jobs re-run because their worker died mid-execution | 3 (expected under at-least-once) |
-| Succeeded / dead-lettered | 2,000 / 0 |
-| Throughput | 192 jobs/s, 10.4 s wall time |
+| Jobs that needed at least one retry | 412 |
+| Of those, succeeded / dead-lettered after 5 attempts | 410 / 2 |
+| p95 handler duration | 23 ms |
+| Wall time | 17.2 s, including the backoff waits of the last retries |
+
+**Chaos run:** 50,000 jobs on 8 workers. Throughout the run, a script sends `SIGKILL` to random workers and restarts them. On top of that, each job has a 0.1% chance of crashing its worker after it completes but before the ACK.
+
+| Metric | Run 1 | Run 2 |
+|---|---|---|
+| Worker crashes (`SIGKILL` + before ACK) | 159 (104 + 55) | 127 (99 + 28) |
+| Messages reclaimed from dead workers | 524 | 423 |
+| Redeliveries of completed jobs caught by idempotency | **189** | **119** |
+| Jobs completed more than once | **0** | **0** |
+| Jobs lost or stuck | **0** | **0** |
+| Jobs re-run because their worker died mid-execution | 269 | 242 |
+| Throughput | 490 jobs/s | 547 jobs/s |
+
+The re-runs are expected: if a worker dies halfway through a job, running it again is the only way to finish it.
 
 **Rate-limit fairness:** one noisy client sends `POST /jobs` as fast as it can (25 parallel loops) for 10 seconds. At the same time, four normal clients each send a steady 20 requests/s. The limit is 100/s per client with a burst of 200.
 
@@ -229,23 +240,32 @@ Local run on a laptop (Docker Desktop, 3 workers × 4 consumers, `sleep` jobs of
 
 The noisy client's accepted count matches the bucket math exactly: 200 burst + 100/s × 10 s = 1,200 over 10 s. The API rejected about 11,500 requests/s from it while the normal clients got every request through.
 
-Throughput is measured with the benchmark's monotonic clock. Latency percentiles come from Postgres timestamps. With 2,000 jobs enqueued at once, queue-to-done latency mostly reflects time spent waiting in the backlog.
+Throughput is measured with the benchmark's monotonic clock. Completions, re-runs and stuck jobs are counted from each job's event history in Postgres.
 
 Reproduce:
 
 ```bash
-docker compose up -d --build --scale worker=3
+export RATE_LIMIT_PER_SEC=0   # measure the workers, not the rate limiter
+
+# Scaling: repeat with worker=1 and worker=8
+docker compose up -d --build --scale worker=8
+npm run bench -- --jobs 15000 --ms 20 --fail-rate 0
+
+# Failures and retries
+docker compose up -d --scale worker=3
 npm run bench -- --jobs 2000 --ms 20 --fail-rate 0.2
 
-# Chaos: each job has a 0.5% chance of killing its worker after completion but before ACK
-CHAOS_CRASH_RATE=0.005 LOCK_TTL_MS=2000 CLAIM_IDLE_MS=3000 docker compose up -d --scale worker=3 worker
-npm run bench -- --jobs 2000 --ms 20 --fail-rate 0
+# Chaos: run the bench while a second terminal kills workers
+CHAOS_CRASH_RATE=0.001 LOCK_TTL_MS=2000 CLAIM_IDLE_MS=3000 docker compose up -d --scale worker=8
+npm run bench -- --jobs 50000 --ms 20 --fail-rate 0
+./scripts/kill-workers.sh 0.3
 
 # Rate-limit fairness: one noisy client vs. four normal ones
+unset RATE_LIMIT_PER_SEC && docker compose up -d api
 npm run bench:ratelimit -- --seconds 10
 ```
 
-The throughput benchmarks above were taken with rate limiting off (`RATE_LIMIT_PER_SEC=0 docker compose up -d api`). With it on, `bench.ts` backs off on `429` and reports how many requests were throttled.
+With rate limiting on, `bench.ts` backs off on `429` and reports how many requests were throttled.
 
 ## Tests
 
@@ -261,7 +281,7 @@ npm run test:integration
 |---|---|---|
 | `test/unit` | 23 | Backoff math, config parsing, client identification for rate limiting, webhook error classification. No Redis or Postgres. |
 | `test/api` | 29 | Status codes, response bodies and headers for each endpoint, over HTTP. |
-| `test/integration` | 24 | Workers running against real Redis and Postgres: retries, crash recovery, duplicate delivery. |
+| `test/integration` | 25 | Workers running against real Redis and Postgres: retries, crash recovery, duplicate delivery. |
 
 API and integration tests use real Redis and Postgres, and each test has its own key prefix. Together the suite covers:
 
@@ -274,6 +294,7 @@ API and integration tests use real Redis and Postgres, and each test has its own
 - non-retryable errors skipping retries
 - **duplicate delivery of a completed job is skipped** (handler runs once)
 - **crash after completion but before ACK** is reclaimed by another worker and not re-run
+- **a crash between saving success in Postgres and in Redis** doesn't leave the job stuck
 - **a slow job on a live, heartbeating worker is never reclaimed**
 - orphaned messages from a dead consumer get reclaimed and processed
 - poison-pill detection via delivery count
@@ -290,7 +311,7 @@ API and integration tests use real Redis and Postgres, and each test has its own
 - a webhook job always sends its job ID as the `Idempotency-Key`, even if the caller supplies a different one
 - config validation
 
-76 tests in total.
+77 tests in total.
 
 CI runs typecheck, tests (with Redis and Postgres service containers), and a Docker build on every push.
 
@@ -328,6 +349,7 @@ src/
   jobs/handlers.ts  job type definitions
   sink.ts         flaky webhook receiver for demos
 scripts/bench.ts  load test + metrics
+scripts/kill-workers.sh  kills random workers during a load test
 test/             unit, API and integration tests
 monitoring/       Prometheus config and alert rules, Grafana provisioning and dashboard
 docs/             screenshots
